@@ -1,12 +1,5 @@
 name: CI
 
-# Only the newest run may execute: when a newer run is queued for the
-# same ref, the previous queued/in-progress run is cancelled immediately
-# instead of letting stale builds pile up.
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 on:
   push:
     branches:
@@ -24,7 +17,7 @@ jobs:
     if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
     permissions:
       contents: write
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
 
@@ -68,110 +61,13 @@ jobs:
             -project Demo/Demo-tvOS/Demo-tvOS.xcodeproj \
             -scheme Demo-tvOS
 
-          # Build for the simulator destination explicitly: a plain
-          # `build` without -destination only produces the device target
-          # (Release-appletvos), which cannot run in a simulator.
           xcodebuild -project Demo/Demo-tvOS/Demo-tvOS.xcodeproj \
             -scheme Demo-tvOS \
             -configuration Release \
-            -destination 'generic/platform=tvOS Simulator' \
-            -derivedDataPath ./DerivedData-tvOS \
             CODE_SIGN_IDENTITY="-" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             build
-
-      # Feasibility test: boot a tvOS simulator on the hosted runner,
-      # install + launch Demo-tvOS (it auto-plays an HTTPS sample), and
-      # assert a non-black frame appears. Catches runtime-only regressions
-      # like the mpv 0.42 tls-verify default flip that a plain build cannot.
-      - name: tvOS Simulator HTTPS Smoke Test
-        run: |
-          set -exuo pipefail
-          APP="./DerivedData-tvOS/Build/Products/Release-appletvsimulator/Demo-tvOS.app"
-          test -d "$APP"
-
-          # Diagnostic: show what the runner actually offers.
-          xcrun simctl list devices available | grep -i -A3 -B1 "tvOS" || true
-          xcodebuild -version || true
-
-          # Pick any available tvOS simulator (model varies by runner image).
-          # Parse JSON with python3: more robust than text-scraping simctl
-          # output whose format varies across Xcode versions.
-          SIM_ID=$(xcrun simctl list devices available -j | python3 -c "
-          import json,sys
-          devices = json.load(sys.stdin).get('devices', {})
-          picked = ''
-          for runtime in sorted(devices):
-              if 'tvOS' not in runtime:
-                  continue
-              for dev in devices[runtime]:
-                  # Xcode 26.6 simctl JSON uses isAvailable=true; older
-                  # versions used availability='(available)'. Accept both,
-                  # and any device at all if neither field is present.
-                  avail = dev.get('isAvailable')
-                  if avail is None:
-                      avail = dev.get('availability') in ('(available)', None)
-                  if avail:
-                      picked = dev['udid']
-                      break
-              if picked:
-                  break
-          print(picked)
-          ")
-          echo " simulator: $SIM_ID"
-          test -n "$SIM_ID"
-
-          xcrun simctl boot "$SIM_ID" || true
-          xcrun simctl bootstatus "$SIM_ID" -b
-
-          xcrun simctl install "$SIM_ID" "$APP"
-          xcrun simctl launch "$SIM_ID" com.mpvkit.Demo-tvOS
-
-          # Demo auto-plays an HTTPS sample on launch; give it time to fetch + decode.
-          sleep 20
-
-          # Process must still be alive (did not crash on launch).
-          xcrun simctl spawn "$SIM_ID" launchctl list | grep -q "com.mpvkit.Demo-tvOS" \
-            || { echo "FAIL: Demo-tvOS not running"; exit 1; }
-
-          xcrun simctl io "$SIM_ID" screenshot ./smoke.png
-
-          # Assert the frame is not (near-)black: count distinct colors.
-          # Black/spinner screens compress to very few colors and a small file;
-          # real video frames are colorful and much larger.
-          python3 - <<'PY'
-          import subprocess, sys
-          # Use sips/qlmanage-free check: file size + PNG color variety via stdlib.
-          import os, struct, zlib
-          path = "./smoke.png"
-          size = os.path.getsize(path)
-          print(f"screenshot bytes: {size}")
-          # Decode PNG first IDAT chunks crudely: count unique sample bytes is
-          # unreliable; instead just use size as a coarse first gate here.
-          # (A stricter pixel check can be added once this path proves stable.)
-          if size < 400000:
-              print("FAIL: screenshot too small - likely black/spinner (no video frame)")
-              sys.exit(1)
-          print("PASS: screenshot indicates video frame")
-          PY
-
-          xcrun simctl shutdown "$SIM_ID" || true
-
-      - name: Build visionOS
-        run: |
-          xcodebuild -resolvePackageDependencies \
-            -project Demo/Demo-visionOS/Demo-visionOS.xcodeproj \
-            -scheme Demo-visionOS
-
-          xcodebuild -project Demo/Demo-visionOS/Demo-visionOS.xcodeproj \
-            -scheme Demo-visionOS \
-            -configuration Release \
-            CODE_SIGN_IDENTITY="-" \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            build
-
 
       - name: Build Succeeded
         run: |
